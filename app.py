@@ -1,153 +1,205 @@
-# app.py
+# app.py — audited, production-ready-ish (FastAPI + yt-dlp)
+import logging
+import os
 from typing import List, Dict, Optional
+
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import yt_dlp
 
-class VideoInfo(BaseModel):
-    title: str
-    description: str
-    # Trường chính mà UI dùng (nếu có progressive mp4 hay combined mp4)
-    download_url: Optional[str] = None
-    thumbnail_url: Optional[str] = None
-    # Nếu không có single mp4 file, chúng ta cung cấp 2 luồng tách rời để client/khác xử lý
-    video_only_url: Optional[str] = None
-    audio_only_url: Optional[str] = None
-    # Nếu URL trả về là HLS manifest (.m3u8) - client có thể stream
-    is_hls: bool = False
-    # Danh sách format rút gọn (để UI hiển thị lựa chọn)
-    available_formats: Optional[List[Dict]] = None
+# Try to import settings from config.py if you added it (recommended).
+try:
+    from config import get_settings
+    SETTINGS = get_settings()
+except Exception:
+    SETTINGS = None
+
+# Logging
+LOG_LEVEL = getattr(logging, (SETTINGS.log_level.upper() if SETTINGS and getattr(SETTINGS, "log_level", None) else "INFO"))
+logging.basicConfig(level=LOG_LEVEL, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("youtube_api_tool")
 
 app = FastAPI(
-    title="YouTube Video Info API (MP4-first)",
-    description="Lấy title, description, thumbnail, và cố gắng trả về MP4 download URL; fallback: video/audio URLs or HLS.",
-    version="1.0",
+    title="YouTube Video Info API (audited)",
+    description="Lấy title, description, thumbnail và link download (ưu tiên MP4).",
+    version="1.1",
 )
 
-# CORS: cho phép frontend truy cập. Trong production, hãy giới hạn allow_origins cho an toàn.
+# CORS: prefer reading allowed origins from settings; fallback to "*" for dev
+if SETTINGS:
+    allowed = SETTINGS.get_origins()
+else:
+    allowed = ["*"]  # DEV: change to specific origins in production
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # DEV: cho phép mọi origin; PRODUCTION: set origin cụ thể
+    allow_origins=allowed,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.get("/")
-async def root():
-    return {
-        "message": "Dùng /info?url=<YOUTUBE_URL>. Trả về title, description, download_url (ưu tiên MP4), thumbnail_url, ..."
-    }
+# --- Pydantic response models -------------------------------------------------
+class FormatInfo(BaseModel):
+    format_id: Optional[str] = None
+    ext: Optional[str] = None
+    format_note: Optional[str] = None
+    height: Optional[int] = None
+    tbr: Optional[float] = None
+    filesize: Optional[int] = None
+    filesize_approx: Optional[int] = None
+    protocol: Optional[str] = None
+    vcodec: Optional[str] = None
+    acodec: Optional[str] = None
+    url: Optional[str] = None
 
-@app.get("/info", response_model=VideoInfo)
+class VideoInfo(BaseModel):
+    title: str
+    description: str
+    download_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    video_only_url: Optional[str] = None
+    audio_only_url: Optional[str] = None
+    is_hls: bool = False
+    available_formats: Optional[List[FormatInfo]] = []
+
+# --- Helpers -----------------------------------------------------------------
+def pick_best_by_score(formats: List[Dict]) -> Optional[Dict]:
+    """Return format with best (height, tbr, filesize)."""
+    def score(f):
+        return (f.get("height") or 0, f.get("tbr") or 0, f.get("filesize") or 0)
+    try:
+        return max(formats, key=score)
+    except ValueError:
+        return None
+
+# --- Endpoints ---------------------------------------------------------------
+@app.get("/", tags=["root"])
+async def root():
+    return {"message": "Dùng /info?url=<YOUTUBE_URL> — returns title, description, download_url, thumbnail, formats..."}
+
+@app.get("/info", response_model=VideoInfo, tags=["info"])
 async def get_video_info(url: str = Query(..., description="YouTube video URL")):
-    """
-    Trả về thông tin video. Logic chọn URL:
-      1) Ưu tiên progressive MP4 (ext='mp4' và có cả audio+video).
-      2) Nếu không có progressive MP4, tìm combined MP4 nếu có.
-      3) Nếu vẫn không, trả về best video-only (mp4 nếu có) + best audio-only (m4a) để client biết.
-      4) Cuối cùng fallback sang HLS (.m3u8) nếu đó là format duy nhất.
-    """
-    # Format selector: ưu tiên MP4 (video+audio), hoặc merge bestvideo+bestaudio nếu có
-    # (yt-dlp format selector; tuy nhiên extract_info có thể liệt kê nhiều formats).
+    if not url:
+        raise HTTPException(status_code=400, detail="Missing url parameter")
+
+    # Recommended format selector:
+    # Try to get combined MP4 first (video+audio), otherwise bestvideo+audio, fallback best.
     ydl_opts = {
-        'format': 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]',
-        'quiet': True,
-        'skip_download': True,
+        # Prefer mp4 combined; otherwise try bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best
+        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "quiet": True,
+        "skip_download": True,
+        # Network robustness
+        "socket_timeout": 15,   # seconds
+        "retries": 3,
+        "fragment_retries": 3,
+        # do not write files
+        # 'cachedir': False  # optional
     }
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as e:
+        logger.exception("yt_dlp.extract_info failed")
         raise HTTPException(status_code=400, detail=f"Failed to extract info: {e}")
 
-    # Nếu đây là một playlist/object với entries, lấy entry đầu tiên (thường dùng link video đơn lẻ)
+    # If playlist-like, pick first valid entry
     entry = info
-    if isinstance(info, dict) and info.get('entries'):
-        # entries có thể là generator/iterator - lấy phần tử đầu nếu có
-        entries = info.get('entries')
-        if isinstance(entries, list) and entries:
-            entry = entries[0]
+    if isinstance(info, dict) and info.get("entries"):
+        entries = info.get("entries")
+        # entries may be list or generator, pick first non-None dict
+        first = None
+        if isinstance(entries, list):
+            for e in entries:
+                if e:
+                    first = e
+                    break
         else:
-            # cố gắng lấy first via iterator
-            try:
-                entry = next(iter(entries))
-            except Exception:
-                entry = info
+            # iterate safely
+            for e in entries:
+                if e:
+                    first = e
+                    break
+        entry = first or info
 
-    title = entry.get('title', '') or ''
-    description = entry.get('description', '') or ''
-    thumbnail = entry.get('thumbnail', '') or ''
+    title = (entry.get("title") or "")[:200]
+    description = entry.get("description") or ""
+    thumbnail = entry.get("thumbnail") or ""
 
-    formats = entry.get('formats', []) or []
-    # Chuẩn bị danh sách format rút gọn để trả về cho UI (không gửi quá nhiều trường)
-    available_formats = []
+    formats = entry.get("formats") or []
+    # Build available_formats (limit to avoid huge responses)
+    available_formats: List[Dict] = []
     for f in formats:
         available_formats.append({
-            "format_id": f.get("format_id"),
+            "format_id": str(f.get("format_id")) if f.get("format_id") is not None else None,
             "ext": f.get("ext"),
             "format_note": f.get("format_note"),
             "height": f.get("height"),
             "tbr": f.get("tbr"),
             "filesize": f.get("filesize"),
+            "filesize_approx": f.get("filesize_approx"),
             "protocol": f.get("protocol"),
+            "vcodec": f.get("vcodec"),
+            "acodec": f.get("acodec"),
             "url": f.get("url"),
         })
 
-    # 1) Tìm progressive MP4 (có cả vcodec & acodec)
-    progressive_mp4s = [
-        f for f in formats
-        if f.get('ext') == 'mp4' and f.get('vcodec') != 'none' and f.get('acodec') != 'none' and f.get('url')
-    ]
-    def score_format(f):
-        # ưu tiên height > tbr > filesize
-        return (f.get('height') or 0, f.get('tbr') or 0, f.get('filesize') or 0)
+    # Keep a reasonable number to send back (UI can request more if needed)
+    MAX_FORMATS = 40
+    if len(available_formats) > MAX_FORMATS:
+        # sort by best (height, tbr) and take top N
+        available_formats = sorted(available_formats, key=lambda x: ((x.get("height") or 0), (x.get("tbr") or 0)), reverse=True)[:MAX_FORMATS]
 
+    # --- selection logic (MP4-first, then fallback) --------------------------
     download_url = None
     video_only_url = None
     audio_only_url = None
     is_hls = False
 
+    # progressive MP4 (has both vcodec & acodec)
+    progressive_mp4s = [f for f in formats if f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none") and f.get("url")]
     if progressive_mp4s:
-        best = max(progressive_mp4s, key=score_format)
-        download_url = best.get('url')
+        best = pick_best_by_score(progressive_mp4s)
+        download_url = best.get("url")
     else:
-        # 2) Tìm combined MP4 (một số site có combined mp4)
-        combined_mp4s = [f for f in formats if f.get('ext') == 'mp4' and f.get('url')]
+        combined_mp4s = [f for f in formats if f.get("ext") == "mp4" and f.get("url")]
         if combined_mp4s:
-            best = max(combined_mp4s, key=score_format)
-            download_url = best.get('url')
+            best = pick_best_by_score(combined_mp4s)
+            download_url = best.get("url")
         else:
-            # 3) Tìm video-only mp4 + audio-only m4a
-            video_mp4s = [f for f in formats if f.get('ext') == 'mp4' and f.get('vcodec') != 'none' and f.get('url')]
-            audio_m4as = [f for f in formats if f.get('ext') in ('m4a', 'mp4') and f.get('acodec') != 'none' and f.get('url')]
+            video_mp4s = [f for f in formats if f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("url")]
+            audio_m4as = [f for f in formats if f.get("ext") in ("m4a", "mp4") and f.get("acodec") not in (None, "none") and f.get("url")]
             if video_mp4s and audio_m4as:
-                best_video = max(video_mp4s, key=score_format)
-                best_audio = max(audio_m4as, key=lambda x: (x.get('tbr') or 0, x.get('filesize') or 0))
-                video_only_url = best_video.get('url')
-                audio_only_url = best_audio.get('url')
+                best_video = pick_best_by_score(video_mp4s)
+                best_audio = pick_best_by_score(audio_m4as)
+                video_only_url = best_video.get("url")
+                audio_only_url = best_audio.get("url")
             else:
-                # 4) fallback: tìm format HLS / m3u8
-                hls_fmt = next((
-                    f for f in formats
-                    if (f.get('ext') == 'm3u8') or ('m3u8' in (f.get('protocol') or '')) or ('manifest' in (f.get('url') or ''))
-                ), None)
+                # fallback to HLS manifest (m3u8) or any url field
+                hls_fmt = next((f for f in formats if (f.get("ext") == "m3u8") or ("m3u8" in (f.get("protocol") or "")) or (f.get("url") and "manifest" in f.get("url"))), None)
                 if hls_fmt:
-                    download_url = hls_fmt.get('url')
+                    download_url = hls_fmt.get("url")
                     is_hls = True
                 else:
-                    # Không tìm ra format phù hợp -> trả URL chung nếu có (may be manifest or other)
-                    download_url = entry.get('url') or None
+                    # fallback to entry url if present
+                    download_url = entry.get("url") or None
 
-    return VideoInfo(
+    # final sanity: ensure urls are strings or None
+    def ensure_str(u):
+        return str(u) if u is not None else None
+
+    result = VideoInfo(
         title=title,
         description=description,
-        download_url=download_url,
-        thumbnail_url=thumbnail,
-        video_only_url=video_only_url,
-        audio_only_url=audio_only_url,
-        is_hls=is_hls,
-        available_formats=available_formats
+        download_url=ensure_str(download_url),
+        thumbnail_url=ensure_str(thumbnail),
+        video_only_url=ensure_str(video_only_url),
+        audio_only_url=ensure_str(audio_only_url),
+        is_hls=bool(is_hls),
+        available_formats=[FormatInfo(**f) for f in available_formats]
     )
+    logger.debug("Returning info for URL: %s (title=%s, download=%s, hls=%s)", url, title, bool(download_url), is_hls)
+    return result
