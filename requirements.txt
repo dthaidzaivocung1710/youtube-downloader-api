@@ -1,0 +1,4 @@
+echo fastapi> requirements.txt
+echo "uvicorn[standard]">> requirements.txt
+echo yt-dlp>> requirements.txt
+echo pydantic>> requirements.txt
